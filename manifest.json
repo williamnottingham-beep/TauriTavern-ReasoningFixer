@@ -1,0 +1,11 @@
+{
+    "display_name": "Reasoning Fixer",
+    "loading_order": 50,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "Custom",
+    "version": "1.0.0",
+    "auto_update": false
+}

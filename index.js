@@ -1,31 +1,80 @@
 const MODULE_NAME = 'reasoning-fixer';
 const BUTTON_CLASS = 'mes_fix_reasoning';
 const BUTTON_HTML = `<div title="Fix Reasoning" class="mes_button ${BUTTON_CLASS} fa-solid fa-wand-magic-sparkles" data-i18n="[title]Fix Reasoning"></div>`;
+const DEFAULT_SETTINGS = {
+    autoMode: true,
+};
 
 let stSyncMesToSwipe = null;
 let stUpdateReasoningUI = null;
+const fixingMessageIds = new Set();
+
+function getSettings() {
+    const context = SillyTavern.getContext();
+    context.extensionSettings[MODULE_NAME] ??= {};
+    for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
+        if (context.extensionSettings[MODULE_NAME][key] === undefined) {
+            context.extensionSettings[MODULE_NAME][key] = value;
+        }
+    }
+    return context.extensionSettings[MODULE_NAME];
+}
+
+function renderSettingsUI() {
+    if ($('#reasoning_fixer_settings').length) return;
+
+    const settings = getSettings();
+    const html = `
+        <div id="reasoning_fixer_settings" class="reasoning-fixer-settings">
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b>Reasoning Fixer</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
+                    <label class="checkbox_label" for="reasoning_fixer_auto_mode">
+                        <input id="reasoning_fixer_auto_mode" type="checkbox" ${settings.autoMode ? 'checked' : ''} />
+                        <span>Automatic Mode (auto-fix incoming AI messages)</span>
+                    </label>
+                </div>
+            </div>
+        </div>
+    `;
+
+    $('#extensions_settings').append(html);
+    $('#reasoning_fixer_auto_mode').on('change', function () {
+        getSettings().autoMode = Boolean($(this).prop('checked'));
+        SillyTavern.getContext().saveSettingsDebounced();
+    });
+}
 
 /**
  * Try loading optional core helpers from SillyTavern.
  * Falls back gracefully if paths or versions differ.
  */
 async function loadOptionalHelpers() {
-    try {
-        const scriptMod = await import('../../../script.js');
-        if (typeof scriptMod.syncMesToSwipe === 'function') {
-            stSyncMesToSwipe = scriptMod.syncMesToSwipe;
+    for (const path of ['../../../../script.js', '../../../script.js']) {
+        try {
+            const scriptMod = await import(path);
+            if (typeof scriptMod.syncMesToSwipe === 'function') {
+                stSyncMesToSwipe = scriptMod.syncMesToSwipe;
+                break;
+            }
+        } catch {
+            // Try next candidate path; fallback handled in syncSwipeFallback()
         }
-    } catch {
-        // Fallback handled in syncSwipeFallback()
     }
 
-    try {
-        const reasoningMod = await import('../../reasoning.js');
-        if (typeof reasoningMod.updateReasoningUI === 'function') {
-            stUpdateReasoningUI = reasoningMod.updateReasoningUI;
+    for (const path of ['../../../reasoning.js', '../../reasoning.js']) {
+        try {
+            const reasoningMod = await import(path);
+            if (typeof reasoningMod.updateReasoningUI === 'function') {
+                stUpdateReasoningUI = reasoningMod.updateReasoningUI;
+                break;
+            }
+        } catch {
+            // Try next candidate path; fallback handled in updateReasoningDomFallback()
         }
-    } catch {
-        // Fallback handled in updateReasoningDomFallback()
     }
 }
 
@@ -108,20 +157,29 @@ function syncSwipeFallback(message) {
     }
 }
 
-function updateReasoningDomFallback(messageId, message) {
+function updateReasoningDomFallback(messageId, message, context) {
     const mesElement = $(`#chat .mes[mesid="${messageId}"]`);
     if (!mesElement.length) return;
 
-    const reasoningText = message?.extra?.reasoning ?? '';
+    const reasoningText = (message?.extra?.reasoning ?? '').trim();
+    const hasReasoning = Boolean(reasoningText || message?.extra?.reasoning_duration);
     const details = mesElement.find('.mes_reasoning_details');
     const content = mesElement.find('.mes_reasoning');
 
+    mesElement.toggleClass('reasoning', hasReasoning);
+
     if (content.length) {
-        content.text(reasoningText);
+        if (typeof context?.messageFormatting === 'function') {
+            content.html(context.messageFormatting(reasoningText, '', false, false, messageId, {}, true));
+            content.css('white-space', '');
+        } else {
+            content.text(reasoningText);
+            content.css('white-space', 'pre-wrap');
+        }
     }
 
     if (details.length) {
-        if (!reasoningText && !message?.extra?.reasoning_duration) {
+        if (!hasReasoning) {
             details.removeAttr('open').hide();
         } else {
             details.show();
@@ -132,19 +190,23 @@ function updateReasoningDomFallback(messageId, message) {
 /**
  * Analyze and repair reasoning/body issues on a single message.
  */
-async function fixMessageReasoning(messageId) {
+async function fixMessageReasoning(messageId, { silent = false } = {}) {
     const context = SillyTavern.getContext();
     const chat = context.chat;
     const message = chat?.[messageId];
 
     if (!message) {
-        toastr.error('Message not found.', 'Reasoning Fixer');
+        if (!silent) toastr.error('Message not found.', 'Reasoning Fixer');
+        return;
+    }
+
+    if (silent && (message.is_user || message.is_system || message.mes === '...')) {
         return;
     }
 
     const mesElement = $(`#chat .mes[mesid="${messageId}"]`);
     if (mesElement.find('.edit_textarea:visible').length > 0) {
-        toastr.warning('Please save or cancel your active edit first.', 'Reasoning Fixer');
+        if (!silent) toastr.warning('Please save or cancel your active edit first.', 'Reasoning Fixer');
         return;
     }
 
@@ -230,7 +292,7 @@ async function fixMessageReasoning(messageId) {
     }
 
     if (!fixSummary || (newReasoning === origReasoning && newBody === origBody)) {
-        toastr.info('No reasoning issues detected on this message.', 'Reasoning Fixer');
+        if (!silent) toastr.info('No reasoning issues detected on this message.', 'Reasoning Fixer');
         return;
     }
 
@@ -258,7 +320,7 @@ async function fixMessageReasoning(messageId) {
     if (stUpdateReasoningUI) {
         stUpdateReasoningUI(messageId);
     } else {
-        updateReasoningDomFallback(messageId, message);
+        updateReasoningDomFallback(messageId, message, context);
     }
 
     const eventSource = context.eventSource;
@@ -287,22 +349,44 @@ function injectButtons() {
     });
 }
 
+async function handleAutoFix(messageId, meta) {
+    const settings = getSettings();
+    if (!settings.autoMode) return;
+    if (meta && typeof meta === 'object' && meta.pendingGeneration) return;
+
+    const id = Number(messageId);
+    if (Number.isNaN(id) || fixingMessageIds.has(id)) return;
+
+    fixingMessageIds.add(id);
+    try {
+        await fixMessageReasoning(id, { silent: true });
+    } catch (err) {
+        console.error(`[${MODULE_NAME}] Auto-fix failed:`, err);
+    } finally {
+        fixingMessageIds.delete(id);
+    }
+}
+
 jQuery(async () => {
     await loadOptionalHelpers();
     injectButtons();
+    renderSettingsUI();
 
     // Delegated click handler for all current & future messages
     $(document).on('click', `.${BUTTON_CLASS}`, async function (e) {
         e.stopPropagation();
         const mesElement = $(this).closest('.mes');
         const messageId = Number(mesElement.attr('mesid'));
-        if (Number.isNaN(messageId)) return;
+        if (Number.isNaN(messageId) || fixingMessageIds.has(messageId)) return;
 
+        fixingMessageIds.add(messageId);
         try {
             await fixMessageReasoning(messageId);
         } catch (err) {
             console.error(`[${MODULE_NAME}] Failed to fix reasoning:`, err);
             toastr.error('Failed to fix reasoning. Check browser console for details.', 'Reasoning Fixer');
+        } finally {
+            fixingMessageIds.delete(messageId);
         }
     });
 
@@ -321,6 +405,16 @@ jQuery(async () => {
 
         for (const evt of eventsToRefresh) {
             eventSource.on(evt, injectButtons);
+        }
+
+        if (eventTypes.APP_READY) {
+            eventSource.on(eventTypes.APP_READY, renderSettingsUI);
+        }
+        if (eventTypes.CHARACTER_MESSAGE_RENDERED) {
+            eventSource.on(eventTypes.CHARACTER_MESSAGE_RENDERED, handleAutoFix);
+        }
+        if (eventTypes.MESSAGE_SWIPED) {
+            eventSource.on(eventTypes.MESSAGE_SWIPED, handleAutoFix);
         }
     }
 });
